@@ -1,0 +1,1 @@
+/usr/bin/c++ CMakeFiles/subscriber_example.dir/examples/subscriber_example.cpp.o -o subscriber_example  -Wl,-rpath,/home/zhangyin/study/demo_ice/light_iceoryx/build liblight_iceoryx.so -lrt 

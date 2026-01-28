@@ -1,0 +1,1 @@
+/usr/bin/c++ CMakeFiles/multi_pub.dir/examples/multi_pub.cpp.o -o multi_pub  -Wl,-rpath,/home/zhangyin/study/demo_ice/light_iceoryx/build liblight_iceoryx.so -lrt 

@@ -1,0 +1,1 @@
+/usr/bin/c++ CMakeFiles/publisher_example.dir/examples/publisher_example.cpp.o -o publisher_example  -Wl,-rpath,/home/zhangyin/study/demo_ice/light_iceoryx/build liblight_iceoryx.so -lrt 

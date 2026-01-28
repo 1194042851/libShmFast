@@ -1,0 +1,1 @@
+/usr/bin/c++ -fPIC -shared -Wl,-soname,liblight_iceoryx.so -o liblight_iceoryx.so CMakeFiles/light_iceoryx.dir/src/shm_manager.cpp.o  -lrt 
