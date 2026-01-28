@@ -1,3 +1,70 @@
+/**
+ * @file shm_manager.cpp
+ * @brief 共享内存管理器实现
+ *
+ * 本文件实现了 ShmManager 类，负责共享内存的创建、映射、chunk 池管理和订阅者管理。
+ *
+ * 核心功能：
+ * 1. 共享内存管理：
+ *    - 创建管理区和数据区共享内存（/iox_m_*, /iox_d_*）
+ *    - 支持首次创建和后续 attach 两种模式
+ *    - 使用 mmap 映射到进程地址空间
+ *    - 管理进程计数，最后一个进程负责销毁
+ *
+ * 2. Chunk 池管理：
+ *    - initChunkPool(): 初始化 chunk 池，构建空闲链表
+ *    - allocateChunk(): 从空闲链表分配 chunk
+ *    - freeChunk(): 回收 chunk 到空闲链表
+ *    - 使用 CAS 无锁栈实现线程安全
+ *
+ * 3. 订阅者管理：
+ *    - registerSubscriber(): 注册新订阅者（CAS 分配索引）
+ *    - unregisterSubscriber(): 注销订阅者
+ *
+ * 4. 数据分发：
+ *    - dispatchChunk(): 将 chunk 分发给所有活跃订阅者
+ *    - 增加引用计数
+ *    - 推入订阅者队列
+ *    - 通知订阅者
+ *    - 处理队列满（丢旧推新策略）
+ *
+ * 5. 通知机制：
+ *    - notifySubscriber(): 通知单个订阅者
+ *    - waitForNotification(): 等待通知
+ *
+ * 首次创建 vs Attach：
+ * - 首次创建（第一个 ShmManager）：
+ *   - shm_open(O_CREAT | O_EXCL) 成功
+ *   - ftruncate 设置大小
+ *   - 初始化 ShmManagerHeader
+ *   - 初始化条件变量
+ *   - 初始化 chunk 池
+ *   - 设置 m_initialized = true
+ *   - 设置 m_processCount = 1
+ *
+ * - 后续 Attach（其他 ShmManager 或 Subscriber）：
+ *   - shm_open(无 O_CREAT)
+ *   - mmap 映射
+ *   - 等待 m_initialized == true（最多 5s）
+ *   - 验证 m_chunkSize 匹配
+ *   - 增加 m_processCount
+ *
+ * 线程安全性：
+ * - 所有公共方法都是线程安全的
+ * - 使用原子操作和 CAS 无锁算法
+ * - 支持多发布者、多订阅者并发访问
+ *
+ * 错误处理：
+ * - 共享内存创建失败：打印错误，设置 m_ready=false
+ * - mmap 失败：清理已分配资源，m_ready=false
+ * - chunkSize 不匹配：拒绝 attach，清理资源
+ * - chunk 池耗尽：allocateChunk() 返回 nullptr
+ *
+ * 资源管理：
+ * - RAII 设计：构造函数创建，析构函数清理
+ * - 进程计数确保最后一个进程销毁资源
+ * - 共享内存自动 unlink
+ */
 #include "light_iceoryx/shm_manager.hpp"
 #include <iostream>
 #include <cstring>
@@ -8,6 +75,68 @@
 
 namespace iox {
 
+/**
+ * @brief ShmManager 构造函数
+ *
+ * 创建或 attach 到共享内存，初始化 chunk 池和订阅者管理。
+ *
+ * @param serviceName 服务名称（用于生成共享内存名称）
+ * @param dataSize 数据区大小（字节）
+ * @param chunkSize 单个 chunk 大小（包含头部），0 表示使用默认值
+ *
+ * 实现流程：
+ * 1. 初始化参数：
+ *    - 设置 m_chunkSize（如果为 0，使用 DEFAULT_CHUNK_SIZE）
+ *    - 检查 chunkSize >= MIN_CHUNK_SIZE
+ *    - 生成共享内存名称
+ *
+ * 2. 创建/打开管理区共享内存：
+ *    - 尝试 O_CREAT | O_EXCL（首次创建）
+ *    - 如果 EEXIST，重新打开（attach 场景）
+ *    - ftruncate 设置大小（仅首次创建）
+ *    - mmap 映射
+ *
+ * 3. 初始化管理区头部：
+ *    - 首次创建：new (header) ShmManagerHeader()，初始化所有字段
+ *    - 首次创建：调用 init() 初始化条件变量
+ *    - 首次创建：设置 m_initialized = true, m_processCount = 1
+ *    - Attach：等待 m_initialized == true（最多 5s）
+ *    - Attach：增加 m_processCount
+ *    - 恢复场景：如果未初始化，CAS 争抢初始化权
+ *
+ * 4. 验证 chunkSize 一致性：
+ *    - 检查 existingChunkSize 与 m_chunkSize 是否匹配
+ *    - 不匹配则拒绝 attach，清理资源
+ *
+ * 5. 创建/打开数据区共享内存：
+ *    - 尝试 O_CREAT | O_EXCL（首次创建）
+ *    - 如果 EEXIST，重新打开（attach 场景）
+ *    - ftruncate 设置大小（仅首次创建）
+ *    - Attach：使用 fstat 获取实际大小
+ *    - mmap 映射
+ *
+ * 6. 初始化 chunk 池：
+ *    - 首次创建：调用 initChunkPool()
+ *    - 失败则清理所有资源
+ *    - 恢复场景：如果 totalChunkCount == 0，CAS 争抢初始化权
+ *    - 等待初始化完成（最多 5s）
+ *
+ * 7. 设置 m_ready = true
+ *
+ * 错误处理：
+ * - chunkSize 太小：打印错误，直接返回
+ * - shm_open 失败：打印错误，直接返回
+ * - ftruncate 失败：关闭 fd，unlink，返回
+ * - mmap 失败：关闭 fd，unlink，munmap，返回
+ * - chunkSize 不匹配：递减 processCount，munmap，close，返回
+ * - initChunkPool 失败：清理所有资源（管理区 + 数据区），返回
+ *
+ * 竞态处理：
+ * - 首次创建 vs Attach：使用 O_CREAT | O_EXCL 区分
+ * - 多进程同时 attach：等待 m_initialized
+ * - 恢复场景初始化：CAS 争抢初始化权
+ * - 进程计数：使用 fetch_add/fetch_sub
+ */
 ShmManager::ShmManager(const std::string& serviceName, size_t dataSize, size_t chunkSize) noexcept
     : m_serviceName(serviceName), m_dataSize(dataSize) {
     m_ready = false;
@@ -259,6 +388,42 @@ ShmManager::ShmManager(const std::string& serviceName, size_t dataSize, size_t c
     std::cout << "ShmManager created successfully for service: " << serviceName << std::endl;
 }
 
+/**
+ * @brief ShmManager 析构函数
+ *
+ * 销毁 ShmManager，清理共享内存资源。如果是最后一个进程，则销毁共享内存。
+ *
+ * 实现流程：
+ * 1. 递减进程计数：
+ *    - m_processCount.fetch_sub(1)
+ *    - 如果原值为 1（最后一个进程），设置 shouldDestroy = true
+ *
+ * 2. 如果是最后一个进程：
+ *    - 调用 m_conditionVariable.destroy()
+ *
+ * 3. 清理映射和文件描述符：
+ *    - munmap(m_dataAddr)
+ *    - munmap(m_managementAddr)
+ *    - close(m_dataFd)
+ *    - close(m_managementFd)
+ *
+ * 4. 如果是最后一个进程：
+ *    - shm_unlink(m_managementShmName)
+ *    - shm_unlink(m_dataShmName)
+ *
+ * 销毁时机：
+ * - m_processCount == 1 → 递减后为 0，执行销毁
+ * - m_processCount > 1 → 递减但不销毁
+ *
+ * 线程安全性：
+ * - 多个进程同时析构是安全的
+ * - 只有一个进程会真正执行销毁（CAS）
+ *
+ * 注意事项：
+ * - 应确保所有已分配 chunk 已释放
+ * - 订阅者应在析构前清空队列
+ * - 销毁后，其他进程无法 attach
+ */
 ShmManager::~ShmManager() noexcept {
     bool shouldDestroy = false;
     if (m_managementAddr && m_managementAddr != MAP_FAILED) {
@@ -293,6 +458,57 @@ ShmManager::~ShmManager() noexcept {
     std::cout << "ShmManager destroyed" << std::endl;
 }
 
+/**
+ * @brief 初始化 chunk 池（构建空闲链表）
+ *
+ * 首次创建共享内存时调用，将数据区划分为多个 chunk 并构建空闲链表。
+ *
+ * @return true: 成功，false: 失败
+ *
+ * 实现步骤：
+ * 1. 防御性检查：
+ *    - chunkSize >= MIN_CHUNK_SIZE
+ *    - chunkSize != 0
+ *    - dataSize >= chunkSize
+ *
+ * 2. 计算 chunk 数量：
+ *    - chunkCount = dataSize / chunkSize
+ *    - 确保 chunkCount >= 1
+ *
+ * 3. 计算每个 chunk 的地址：
+ *    - dataStart = m_dataAddr
+ *    - firstChunk = dataStart
+ *
+ * 4. 计算 payload 大小：
+ *    - payloadSize = chunkSize - sizeof(ChunkHeader)
+ *    - 确保 chunkSize >= MIN_CHUNK_SIZE，减法安全
+ *
+ * 5. 遍历所有 chunk：
+ *    - 初始化 chunk（init()）
+ *    - 设置 m_userPayloadSize = payloadSize
+ *    - 计算下一个 chunk 的地址：nextChunkPtr = currentChunk + chunkSize
+ *    - 设置 m_nextChunk 指向下一个 chunk（相对指针）
+ *    - 最后一个 chunk 的 m_nextChunk = nullptr（链表终止）
+ *
+ * 6. 设置空闲链表头：
+ *    - m_freeChunkHead.set(SEGMENT_ID_DATA, 0)
+ *    - m_totalChunkCount = chunkCount
+ *
+ * 内存布局：
+ * @code
+ * 数据区：| Chunk 0 | Chunk 1 | ... | Chunk N-1 |
+ * 空闲链表：m_freeChunkHead → Chunk 0 → Chunk 1 → ... → Chunk N-1 → nullptr
+ * @endcode
+ *
+ * 线程安全性：
+ * - 只在首次创建时调用，多进程 attach 不会调用
+ * - 使用 m_totalChunkCount CAS 防止重复初始化
+ *
+ * 注意事项：
+ * - 必须在共享内存首次创建后调用
+ * - 只应调用一次（通过 CAS 保护）
+ * - chunkCount 必须为正数
+ */
 bool ShmManager::initChunkPool() noexcept {
     // 【修复】防御性检查：确保 chunkSize 足够大，防止下溢
     if (m_chunkSize < MIN_CHUNK_SIZE) {
@@ -346,6 +562,59 @@ bool ShmManager::initChunkPool() noexcept {
     return true;
 }
 
+/**
+ * @brief 分配一个 chunk
+ *
+ * 从空闲链表中分配一个 chunk，用于存储发布者数据。
+ *
+ * @param size 用户数据大小（不包括 ChunkHeader）
+ * @return ChunkHeader 指针（成功），nullptr（失败）
+ *
+ * 实现步骤：
+ * 1. 检查是否就绪：
+ *    - m_ready == true
+ *    - m_managementAddr 有效
+ *    - m_dataAddr 有效
+ *
+ * 2. 检查 chunkSize 有效性（防御性）：
+ *    - chunkSize >= sizeof(ChunkHeader)
+ *
+ * 3. 验证请求大小：
+ *    - 检查 size + sizeof(ChunkHeader) 是否会溢出
+ *    - 检查 size + sizeof(ChunkHeader) <= chunkSize
+ *
+ * 4. 从空闲链表弹出 chunk：
+ *    - 调用 popFromFreeList()
+ *    - 如果失败（链表空），返回 nullptr
+ *
+ * 5. 初始化 chunk：
+ *    - markInUse(): 标记为使用中
+ *    - m_userPayloadSize = size
+ *    - sequence_number = 0（dispatch 时更新）
+ *    - ref_count = 1（发布者持有）
+ *
+ * 失败条件：
+ * - 未就绪（m_ready=false）
+ * - 空闲链表空（池耗尽）
+ * - 请求大小超过 chunk 容量
+ * - 请求大小会导致溢出
+ *
+ * 线程安全性：
+ * - 多个发布者可以同时调用
+ * - popFromFreeList() 使用 CAS 无锁栈
+ *
+ * 使用示例：
+ * @code
+ * ChunkHeader* chunk = shm.allocateChunk(sizeof(MyData));
+ * if (chunk) {
+ *     MyData* data = reinterpret_cast<MyData*>(chunk->payload());
+ *     data->value = 42;
+ *     shm.dispatchChunk(chunk);
+ * } else {
+ *     // 池耗尽，丢弃此消息
+ * }
+ * @endcode
+ */
 ChunkHeader* ShmManager::allocateChunk(size_t size) noexcept {
     if (!m_ready || !m_managementAddr || !m_dataAddr) {
         return nullptr;
@@ -400,6 +669,31 @@ ChunkHeader* ShmManager::allocateChunk(size_t size) noexcept {
     return chunk;
 }
 
+/**
+ * @brief 释放一个 chunk（直接回收，不经过订阅者）
+ *
+ * 将 chunk 直接回收到空闲链表，通常用于错误恢复场景。
+ * 正常情况下应使用 dispatchChunk() 分发给订阅者。
+ *
+ * @param chunkHeader 要释放的 chunk 指针
+ *
+ * 实现：
+ * - 调用 addToFreeList()
+ * - addToFreeList() 调用 pushFreeChunk()
+ *
+ * 使用场景：
+ * - 分配 chunk 后决定不发布
+ * - dispatchChunk() 失败，需要回滚
+ * - 调试用：强制回收 chunk
+ *
+ * 注意事项：
+ * - chunk 引用计数必须为 1（仅发布者持有）
+ * - dispatchChunk() 后调用此函数是错误的（引用计数 > 1）
+ *
+ * 线程安全性：
+ * - 多个进程可以同时调用
+ * - pushFreeChunk() 使用 CAS 无锁栈
+ */
 void ShmManager::freeChunk(ChunkHeader* chunkHeader) noexcept {
     if (!chunkHeader) {
         return;
@@ -408,11 +702,70 @@ void ShmManager::freeChunk(ChunkHeader* chunkHeader) noexcept {
     addToFreeList(chunkHeader);
 }
 
+/**
+ * @brief 将 chunk 添加到空闲链表
+ *
+ * 内部方法，调用 pushFreeChunk() 回收 chunk。
+ *
+ * @param chunk 要回收的 chunk
+ *
+ * 实现：
+ * - pushFreeChunk(header, m_dataAddr, chunk)
+ *
+ * 使用场景：
+ * - 内部使用，外部应使用 freeChunk()
+ */
 void ShmManager::addToFreeList(ChunkHeader* chunk) noexcept {
     ShmManagerHeader* header = reinterpret_cast<ShmManagerHeader*>(m_managementAddr);
     pushFreeChunk(header, m_dataAddr, chunk);
 }
 
+/**
+ * @brief 从空闲链表取出一个 chunk（无锁 CAS）
+ *
+ * 使用 CAS 原子操作从空闲链表弹出 chunk，实现无锁栈的 pop 操作。
+ *
+ * @return ChunkHeader 指针（成功），nullptr（链表空）
+ *
+ * 实现原理（CAS 循环）：
+ * 1. 加载当前链表头：head = m_freeChunkHead.load()
+ * 2. 检查 head 有效性（isValid()）
+ * 3. 计算地址：chunk = dataStart + head.offset
+ * 4. 读取 next：next = chunk->m_nextChunk
+ * 5. CAS 尝试弹出：
+ *    - compare_exchange_strong(head, next.bumped())
+ *    - 成功：返回 chunk
+ *    - 失败：重试（其他线程修改了 head）
+ *
+ * ABA 问题预防：
+ * - 使用 bumped() 增加版本号
+ * - CAS 失败时会重试加载最新的 head
+ *
+ * 内存顺序：
+ * - load(acquire): 获取最新 head
+ * - compare_exchange_strong(acq_rel): 确保修改可见
+ *
+ * 竞态示例：
+ * - 线程A: pop()
+ *   - load(head = chunkX)
+ *   - next = chunkY
+ * - 线程B: pop()
+ *   - load(head = chunkX)
+ *   - next = chunkY
+ *   - CAS 成功: head → chunkY
+ * - 线程A: CAS 失败（head 已经是 chunkY）
+ *   - 重新 load(head = chunkY)
+ *   - next = chunkZ
+ *   - CAS 成功: head → chunkZ
+ *   - 返回 chunkY
+ *
+ * 失败条件：
+ * - 链表空（m_freeChunkHead.invalid()）
+ *
+ * 线程安全性：
+ * - 多个发布者可以同时调用
+ * - 与 pushFreeChunk() 配合实现无锁栈
+ */
 ChunkHeader* ShmManager::popFromFreeList() noexcept {
     ShmManagerHeader* header = reinterpret_cast<ShmManagerHeader*>(m_managementAddr);
     RelativePointer* freeHead = &header->m_freeChunkHead;
@@ -434,6 +787,44 @@ ChunkHeader* ShmManager::popFromFreeList() noexcept {
     }
 }
 
+/**
+ * @brief 注册新订阅者
+ *
+ * 在订阅者端口池中分配一个空闲槽位。
+ *
+ * @return 订阅者索引（0 ~ 15），INVALID_INDEX 表示失败
+ *
+ * 实现步骤：
+ * 1. 遍历 m_subscriberPorts[0..15]
+ * 2. 对每个端口，尝试 CAS 设置 m_active = 1
+ * 3. CAS 成功：记录索引，返回索引
+ * 4. 遍历完未成功：返回 INVALID_INDEX
+ *
+ * CAS 逻辑：
+ * @code
+ * expected = 0
+ * if (m_active.compare_exchange_strong(expected, 1)) {
+ *     return i;  // 注册成功
+ * }
+ * // CAS 失败，继续下一个
+ * @endcode
+ *
+ * 失败条件：
+ * - 所有 16 个槽位都已被占用
+ * - 共享内存未初始化
+ *
+ * 线程安全性：
+ * - 多个订阅者可以同时注册
+ * - CAS 确保每个索引只分配给一个订阅者
+ *
+ * 使用场景：
+ * - Subscriber 构造函数调用
+ * - 每个进程/线程需要一个独立索引
+ *
+ * 注意事项：
+ * - 必须在 attach 共享内存后调用
+ * - 使用后必须调用 unregisterSubscriber() 注销
+ */
 Index ShmManager::registerSubscriber() noexcept {
     ShmManagerHeader* header = reinterpret_cast<ShmManagerHeader*>(m_managementAddr);
 
@@ -451,6 +842,80 @@ Index ShmManager::registerSubscriber() noexcept {
     return INVALID_INDEX;
 }
 
+/**
+ * @brief 分发 chunk 到所有订阅者
+ *
+ * 将 chunk 复制引用给所有活跃订阅者，并通知他们。
+ *
+ * @param chunk 要分发的 chunk 指针
+ * @return true: 至少一个订阅者收到数据，false: 无订阅者或失败
+ *
+ * 实现流程：
+ * 1. 检查有效性：
+ *    - m_ready == true
+ *    - m_managementAddr 有效
+ *    - m_dataAddr 有效
+ *    - chunk 非空
+ *
+ * 2. 计算偏移和序列号：
+ *    - offset = chunk - dataBase
+ *    - seq = m_globalSequenceNumber.fetch_add(1)
+ *    - chunk->sequence_number = seq
+ *
+ * 3. 统计活跃订阅者：
+ *    - 遍历 m_subscriberPorts[0..15]
+ *    - 统计 m_active == 1 的端口数
+ *
+ * 4. 遍历所有订阅者端口：
+ *    a. 检查 m_active == 1
+ *    b. chunk->addRef() 增加引用计数
+ *    c. 创建 RelativePointer(offset)
+ *    d. 尝试 tryPush() 推入队列
+ *    e. 如果队列满，调用 tryPushOrPopOldest()（丢弃最旧的）
+ *       - 释放最旧的 chunk 引用（ref_count -= 1）
+ *       - 如果 ref_count == 0，回收最旧的 chunk
+ *    f. notifyOne() 通知订阅者
+ *
+ * 5. 如果无订阅者：
+ *    - 释放发布者引用（ref_count -= 1）
+ *    - 如果 ref_count == 0，回收 chunk
+ *    - 返回 false
+ *
+ * 6. 释放发布者引用：
+ *    - chunk->releaseRef()
+ *    - 如果 ref_count == 0，回收 chunk
+ *
+ * 7. 返回是否发生溢出
+ *
+ * 引用计数管理：
+ * - 初始：ref_count = 1（发布者）
+ * - 分发：ref_count += N（N 个订阅者）
+ * - 发布者释放：ref_count -= 1
+ * - 订阅者释放：ref_count -= 1
+ * - 全部释放：ref_count = 0 → 回收
+ *
+ * 队列满策略（drop oldest）：
+ * - tryPush() 失败（队列满）
+ * - tryPushOrPopOldest() 弹出最旧的
+ * - 新的 chunk 推入
+ * - 释放最旧的 chunk 引用（ref_count -= 1）
+ *
+ * 线程安全性：
+ * - 支持多个发布者同时 dispatch
+ * - 多个订阅者同时 receive
+ *
+ * 使用示例：
+ * @code
+ * ChunkHeader* chunk = shm.allocateChunk(sizeof(MyData));
+ * // ... 填充数据 ...
+ * shm.dispatchChunk(chunk);  // 引用计数转移给订阅者
+ * chunk = nullptr;  // 发布者不应再访问
+ * @endcode
+ *
+ * 注意事项：
+ * - dispatchChunk() 后发布者不应再访问 chunk
+ * - chunk 生命周期由订阅者引用计数管理
+ */
 bool ShmManager::dispatchChunk(ChunkHeader* chunk) noexcept {
     if (!m_ready || !m_managementAddr || !m_dataAddr || !chunk) {
         return false;
@@ -538,6 +1003,26 @@ bool ShmManager::dispatchChunk(ChunkHeader* chunk) noexcept {
     return !overflow;
 }
 
+/**
+ * @brief 注销订阅者
+ *
+ * 释放订阅者端口，标记为非活跃。
+ *
+ * @param index 订阅者索引（之前 registerSubscriber 返回的值）
+ *
+ * 实现：
+ * - 设置 m_subscriberPorts[index].m_active = 0
+ *
+ * 使用场景：
+ * - Subscriber 析构函数调用
+ *
+ * 注意事项：
+ * - 注销前应清空队列并释放所有 chunk
+ * - 注销后发布者不再向此端口推送数据
+ *
+ * 线程安全性：
+ * - 线程安全，使用 store(memory_order_release)
+ */
 void ShmManager::unregisterSubscriber(Index index) noexcept {
     if (index >= MAX_SUBSCRIBER_COUNT) {
         return;
@@ -547,6 +1032,23 @@ void ShmManager::unregisterSubscriber(Index index) noexcept {
     header->m_subscriberPorts[index].m_active.store(0u, std::memory_order_release);
 }
 
+/**
+ * @brief 通知特定订阅者
+ *
+ * 唤醒等待指定索引的订阅者进程。
+ *
+ * @param index 订阅者索引
+ *
+ * 实现：
+ * - 转发到 m_conditionVariable.notifyOne(index)
+ *
+ * 使用场景：
+ * - dispatchChunk() 后通知订阅者
+ * - 自定义通知场景
+ *
+ * 注意事项：
+ * - index 必须在有效范围内
+ */
 void ShmManager::notifySubscriber(Index index) noexcept {
     if (index >= MAX_SUBSCRIBER_COUNT) {
         return;
@@ -559,6 +1061,18 @@ void ShmManager::notifySubscriber(Index index) noexcept {
     header->m_conditionVariable.notifyOne(index);
 }
 
+/**
+ * @brief 通知所有订阅者
+ *
+ * 唤醒所有等待的订阅者进程。
+ *
+ * 实现：
+ * - 遍历所有 m_subscriberPorts[0..15]
+ * - 对每个活跃端口调用 notifyOne()
+ *
+ * 使用场景：
+ * - 广播通知（当前未使用）
+ */
 void ShmManager::notifyAllSubscribers() noexcept {
     if (!m_ready || !m_managementAddr) {
         return;
@@ -572,6 +1086,30 @@ void ShmManager::notifyAllSubscribers() noexcept {
     }
 }
 
+/**
+ * @brief 等待通知（订阅者使用）
+ *
+ * 阻塞等待直到被通知。
+ *
+ * @param index 订阅者索引
+ * @return true: 被唤醒，false: 参数无效/未初始化
+ *
+ * 实现：
+ * - 转发到 m_conditionVariable.wait(index)
+ *
+ * 使用场景：
+ * - 订阅者等待新数据
+ * - Subscriber.wait() 内部调用
+ *
+ * 替代方案：
+ * - Subscriber.wait() 是更易用的接口
+ * - 此方法用于直接访问 ShmManager
+ *
+ * 注意事项：
+ * - index 必须在有效范围内
+ * - m_ready 必须为 true
+ * - m_managementAddr 必须有效
+ */
 bool ShmManager::waitForNotification(Index index) noexcept {
     if (index >= MAX_SUBSCRIBER_COUNT) {
         return false;
